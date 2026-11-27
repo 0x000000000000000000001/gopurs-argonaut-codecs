@@ -9,6 +9,7 @@ import (
 )
 
 var TextDecoderABI1 = 1
+var StreamDecoderABI1 = 1
 
 type argonautTextWorker func(*recordDecodePlan, *fieldKind, argonautTextCursor) argonautSchemaResult
 
@@ -30,8 +31,19 @@ func DecodeJsonStringImpl(_ int64, fallback, decoder gopurs_runtime.Value, text 
 	if !ok || tag == nil {
 		return gopurs_runtime.Apply(fallback, gopurs_runtime.Str(text))
 	}
-	worker, ok := tag.textWorker.(argonautTextWorker)
-	if !ok || worker == nil {
+	var worker argonautTextWorker
+	switch implementation := tag.textWorker.(type) {
+	case argonautTextWorker:
+		worker = implementation
+	case argonautStreamingDecoder:
+		worker = implementation.fallback
+		if worker != nil && implementation.stream != nil {
+			if value, accepted := argonautTryStreaming(implementation.stream, tag.errors, tag.kind, text); accepted {
+				return gopurs_runtime.Apply(tag.errors.right, value)
+			}
+		}
+	}
+	if worker == nil {
 		return gopurs_runtime.Apply(fallback, gopurs_runtime.Str(text))
 	}
 	input, ok := argonautTextIndex(text)
@@ -369,4 +381,280 @@ func argonautTextArrayValues(c argonautTextCursor) (argonautTextArray, bool) {
 		return argonautTextArray{}, false
 	}
 	return argonautTextArray{int(c.document.tokens[c.index].end)}, true
+}
+
+// Streaming is a separately versioned, optional implementation. It is installed
+// only after the existing text-schema admission has proved every decoder pure.
+// The typedKind layout and the original text/index ABI remain unchanged.
+type argonautStreamingDecoder struct {
+	stream   argonautStreamWorker
+	fallback argonautTextWorker
+}
+
+func argonautCompileStreamSchema(original gopurs_runtime.Value, worker argonautStreamWorker) gopurs_runtime.Value {
+	tag, ok := gopurs_runtime.FunctionData[*typedKind](original)
+	if !ok || tag == nil || tag.worker == nil || worker == nil {
+		return original
+	}
+	fallback, ok := tag.textWorker.(argonautTextWorker)
+	if !ok || fallback == nil {
+		return original
+	}
+	compiled := *tag
+	compiled.textWorker = argonautStreamingDecoder{worker, fallback}
+	return gopurs_runtime.WithFunctionData(original, &compiled)
+}
+
+// Each attempt has private state. Failure discards every partial result and
+// resumes the original decoder from the complete source. Generated workers
+// never call opaque decoders or error constructors during the attempt.
+type argonautStreamParser struct {
+	text                 string
+	pos, depth           int
+	lastRaw, lastDecoded string
+}
+
+type argonautStreamWorker func(*recordDecodePlan, *fieldKind, *argonautStreamParser) (gopurs_runtime.Value, bool)
+
+func (p *argonautStreamParser) space() {
+	for p.pos < len(p.text) {
+		switch p.text[p.pos] {
+		case ' ', '\t', '\n', '\r':
+			p.pos++
+		default:
+			return
+		}
+	}
+}
+func (p *argonautStreamParser) peek() byte {
+	p.space()
+	if p.pos == len(p.text) {
+		return 0
+	}
+	return p.text[p.pos]
+}
+func (p *argonautStreamParser) take(c byte) bool {
+	if p.peek() != c {
+		return false
+	}
+	p.pos++
+	return true
+}
+func (p *argonautStreamParser) enter() bool {
+	if p.depth >= 10000 {
+		return false
+	}
+	p.depth++
+	return true
+}
+func (p *argonautStreamParser) leave() { p.depth-- }
+func (p *argonautStreamParser) string(owned bool) (string, bool) {
+	p.space()
+	start := p.pos
+	next, end, ok := argonautStreamScanString(p.text, start)
+	if !ok {
+		return "", false
+	}
+	p.pos = next
+	raw := p.text[start+1 : next-1]
+	if end&argonautTextNormalize != 0 {
+		if owned && raw == p.lastRaw {
+			return p.lastDecoded, true
+		}
+		decoded, ok := argonautUnquoteJSON(raw)
+		if !ok {
+			return "", false
+		}
+		if owned {
+			p.lastRaw = raw
+			p.lastDecoded = decoded
+		}
+		return decoded, true
+	}
+	if owned {
+		return strings.Clone(raw), true
+	}
+	return raw, true
+}
+func (p *argonautStreamParser) number() (float64, bool) {
+	p.space()
+	if p.pos == len(p.text) {
+		return 0, false
+	}
+	end, value, ok := argonautStreamScanNumber(p.text, p.pos)
+	if ok {
+		p.pos = end
+	}
+	return value, ok
+}
+func (p *argonautStreamParser) boolean() (bool, bool) {
+	p.space()
+	if strings.HasPrefix(p.text[p.pos:], "true") {
+		p.pos += 4
+		return true, true
+	}
+	if strings.HasPrefix(p.text[p.pos:], "false") {
+		p.pos += 5
+		return false, true
+	}
+	return false, false
+}
+func (p *argonautStreamParser) null() bool {
+	p.space()
+	if !strings.HasPrefix(p.text[p.pos:], "null") {
+		return false
+	}
+	p.pos += 4
+	return true
+}
+
+func argonautTryStreaming(worker argonautStreamWorker, plan *recordDecodePlan, kind *fieldKind, text string) (gopurs_runtime.Value, bool) {
+	if uint64(len(text)) >= uint64(argonautTextNormalize) {
+		return gopurs_runtime.Value{}, false
+	}
+	p := argonautStreamParser{text: text}
+	value, ok := worker(plan, kind, &p)
+	if !ok {
+		return gopurs_runtime.Value{}, false
+	}
+	p.space()
+	if p.pos != len(text) || p.depth != 0 {
+		return gopurs_runtime.Value{}, false
+	}
+	return value, true
+}
+
+func argonautStreamScanString(text string, start int) (int, uint32, bool) {
+	if start < 0 || start >= len(text) || text[start] != '"' {
+		return start, 0, false
+	}
+	pos := start + 1
+	escaped, nonASCII := false, false
+	for pos < len(text) {
+		c := text[pos]
+		pos++
+		if c == '"' {
+			end := uint32(pos)
+			if escaped || (nonASCII && !utf8.ValidString(text[start+1:pos-1])) {
+				end |= argonautTextNormalize
+			}
+			return pos, end, true
+		}
+		if c < 0x20 {
+			return pos, 0, false
+		}
+		if c >= utf8.RuneSelf {
+			nonASCII = true
+		}
+		if c != '\\' {
+			continue
+		}
+		escaped = true
+		if pos == len(text) {
+			return pos, 0, false
+		}
+		escape := text[pos]
+		pos++
+		switch escape {
+		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+		case 'u':
+			if _, ok := argonautJSONHex4(text, pos); !ok {
+				return pos, 0, false
+			}
+			pos += 4
+		default:
+			return pos, 0, false
+		}
+	}
+	return pos, 0, false
+}
+
+// The same exact powers and conservative rounding conditions as Go 1.27's
+// internal/strconv.atof64exact. This subset accepts at most fifteen digits
+// and an exponent between -22 and 22, retaining ParseFloat for all others.
+var argonautStreamDecimalPowers = [...]float64{
+	1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
+	1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+}
+
+func argonautStreamScanNumber(text string, start int) (int, float64, bool) {
+	if start < 0 || start >= len(text) {
+		return start, 0, false
+	}
+	pos := start
+	negative := text[pos] == '-'
+	if negative {
+		pos++
+	}
+	if pos == len(text) {
+		return pos, 0, false
+	}
+	var magnitude uint64
+	digits := 0
+	if text[pos] == '0' {
+		pos++
+		digits++
+	} else {
+		if text[pos] < '1' || text[pos] > '9' {
+			return pos, 0, false
+		}
+		for pos < len(text) && text[pos] >= '0' && text[pos] <= '9' {
+			magnitude = magnitude*10 + uint64(text[pos]-'0')
+			digits++
+			pos++
+		}
+	}
+	fractionDigits := 0
+	if pos < len(text) && text[pos] == '.' {
+		pos++
+		first := pos
+		for pos < len(text) && text[pos] >= '0' && text[pos] <= '9' {
+			magnitude = magnitude*10 + uint64(text[pos]-'0')
+			digits++
+			pos++
+		}
+		fractionDigits = pos - first
+		if fractionDigits == 0 {
+			return pos, 0, false
+		}
+	}
+	exponent := 0
+	if pos < len(text) && (text[pos] == 'e' || text[pos] == 'E') {
+		pos++
+		exponentNegative := false
+		if pos < len(text) && (text[pos] == '+' || text[pos] == '-') {
+			exponentNegative = text[pos] == '-'
+			pos++
+		}
+		first := pos
+		for pos < len(text) && text[pos] >= '0' && text[pos] <= '9' {
+			// Saturation only affects fast-path admission; ParseFloat receives the
+			// complete source for every exponent outside the admitted interval.
+			if exponent < 1000000 {
+				exponent = exponent*10 + int(text[pos]-'0')
+			}
+			pos++
+		}
+		if pos == first {
+			return pos, 0, false
+		}
+		if exponentNegative {
+			exponent = -exponent
+		}
+	}
+	exponent -= fractionDigits
+	if digits <= 15 && magnitude>>52 == 0 && exponent >= -22 && exponent <= 22 {
+		value := float64(magnitude)
+		if negative {
+			value = -value
+		}
+		if exponent < 0 {
+			value /= argonautStreamDecimalPowers[-exponent]
+		} else if exponent > 0 {
+			value *= argonautStreamDecimalPowers[exponent]
+		}
+		return pos, value, true
+	}
+	value, err := strconv.ParseFloat(text[start:pos], 64)
+	return pos, value, err == nil
 }

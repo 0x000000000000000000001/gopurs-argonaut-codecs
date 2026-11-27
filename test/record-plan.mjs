@@ -25,6 +25,11 @@ try {
   writeFileSync(join(work, "output/gopurs_runtime/runtime.go"), readFileSync(join(compiler, "runtime/runtime.go")));
   writeFileSync(join(work, "record/record.go"), readFileSync(`${helper}.go`));
   writeFileSync(join(work, "record/record_test.go"), readFileSync(join(root, "test/record-plan_test.go")));
+  for (const [name, source] of [
+    ["parser", resolve(root, "../gopurs-argonaut-core/src/Data/Argonaut/Parser.go")],
+    ["text", join(root, "src/Data/Argonaut/Decode/Parser.go")],
+  ]) writeFileSync(join(work, `record/${name}.go`), readFileSync(source, "utf8").replace("package Parser", "package Record"));
+  writeFileSync(join(work, "record/stream_owned_test.go"), readFileSync(join(root, "test/stream-owned_test.go")));
   const result = spawnSync("go", ["test", "-race", "-count=1", "./record"], { cwd: work, stdio: "inherit", env: { ...process.env, GOWORK: "off" } });
   if (result.error) throw result.error;
   if (result.status !== 0) process.exitCode = result.status ?? 1;

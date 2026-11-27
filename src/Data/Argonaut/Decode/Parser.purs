@@ -26,6 +26,8 @@ decodeJsonStringWith decoder = decodeJsonStringImpl schemaDecoderABI1 (\text -> 
 
 foreign import textDecoderABI1 :: Int
 
+foreign import streamDecoderABI1 :: Int
+
 foreign import decodeJsonStringImpl
   :: forall a
    . Int
