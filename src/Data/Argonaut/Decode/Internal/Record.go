@@ -369,8 +369,8 @@ func domArrayValues(raw any) (domArray, bool) {
 	case []any:
 		return domArray{raw: value}, true
 	case gopurs_runtime.Value:
-		if value.Type == gopurs_runtime.TypeArray && value.UnsafePtr != nil {
-			return domArray{boxed: *(*[]gopurs_runtime.Value)(value.UnsafePtr)}, true
+		if (value.Type == gopurs_runtime.TypeArray || value.Type == gopurs_runtime.TypeIntArray) && value.UnsafePtr != nil {
+			return domArray{boxed: gopurs_runtime.ArrayValues(value)}, true
 		}
 	}
 	return domArray{}, false
