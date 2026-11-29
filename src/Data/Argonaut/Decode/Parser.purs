@@ -28,6 +28,8 @@ foreign import textDecoderABI1 :: Int
 
 foreign import streamDecoderABI1 :: Int
 
+foreign import streamDecoderABI2 :: Int
+
 foreign import decodeJsonStringImpl
   :: forall a
    . Int

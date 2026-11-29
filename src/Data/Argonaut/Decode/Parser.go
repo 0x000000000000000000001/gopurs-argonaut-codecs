@@ -1,15 +1,21 @@
 package Parser
 
 import (
+	"encoding/binary"
+	"math/bits"
 	"strconv"
 	"strings"
+	"sync"
+	"unicode/utf16"
 	"unicode/utf8"
+	"unsafe"
 
 	"gopurs/output/gopurs_runtime"
 )
 
 var TextDecoderABI1 = 1
 var StreamDecoderABI1 = 1
+var StreamDecoderABI2 = 1
 
 type argonautTextWorker func(*recordDecodePlan, *fieldKind, argonautTextCursor) argonautSchemaResult
 
@@ -50,6 +56,7 @@ func DecodeJsonStringImpl(_ int64, fallback, decoder gopurs_runtime.Value, text 
 	if !ok {
 		return gopurs_runtime.Apply(fallback, gopurs_runtime.Str(text))
 	}
+	defer input.document.release()
 	result := worker(tag.errors, tag.kind, input)
 	if !result.ok {
 		return gopurs_runtime.Apply(tag.errors.left, result.err)
@@ -62,10 +69,73 @@ func DecodeJsonStringImpl(_ int64, fallback, decoder gopurs_runtime.Value, text 
 // all strings entering a final value own their storage. The scanner follows
 // the validated single-pass TAST implementation's grammar and numeric rules.
 type argonautTextToken struct{ start, end, next uint32 }
+
+var argonautTextTokenPool = sync.Pool{}
+
+const (
+	argonautMaxPoolTokens  = 2 << 20
+	argonautStringArenaCap = 16384
+)
+
 type argonautTextDocument struct {
-	text   string
-	tokens []argonautTextToken
+	text        string
+	tokens      []argonautTextToken
+	pooled      *[]argonautTextToken
+	stringChunk []byte
 }
+
+func (d *argonautTextDocument) release() {
+	if d == nil || d.pooled == nil {
+		return
+	}
+	buf := d.tokens
+	d.tokens = nil
+	p := d.pooled
+	d.pooled = nil
+	if cap(buf) <= argonautMaxPoolTokens {
+		*p = buf[:0]
+		argonautTextTokenPool.Put(p)
+	}
+}
+
+func argonautArenaClone(chunk *[]byte, s string, hint int) string {
+	n := len(s)
+	if n == 0 {
+		return ""
+	}
+	b := *chunk
+	if cap(b)-len(b) >= n {
+		off := len(b)
+		b = append(b, s...)
+		*chunk = b
+		return unsafe.String(&b[off], n)
+	}
+	return argonautArenaCloneSlow(chunk, s, hint)
+}
+
+func argonautArenaCloneSlow(chunk *[]byte, s string, hint int) string {
+	n := len(s)
+	if n > argonautStringArenaCap/2 {
+		return strings.Clone(s)
+	}
+	allocCap := argonautStringArenaCap
+	if *chunk == nil && hint > 0 {
+		allocCap = hint / 4
+		if allocCap < 256 {
+			allocCap = 256
+		} else if allocCap > argonautStringArenaCap {
+			allocCap = argonautStringArenaCap
+		}
+		if allocCap < n {
+			allocCap = n
+		}
+	}
+	b := make([]byte, n, allocCap)
+	copy(b, s)
+	*chunk = b
+	return unsafe.String(&b[0], n)
+}
+
 type argonautTextCursor struct {
 	document *argonautTextDocument
 	index    uint32
@@ -81,26 +151,46 @@ func argonautTextIndex(text string) (argonautTextCursor, bool) {
 	if uint64(len(text)) >= uint64(argonautTextNormalize) {
 		return argonautTextCursor{}, false
 	}
-	p := argonautTextParser{document: argonautTextDocument{text: text, tokens: make([]argonautTextToken, 0, len(text)/6+8)}}
+	wantCap := len(text)/6 + 8
+	var pooled *[]argonautTextToken
+	var tokens []argonautTextToken
+	if v := argonautTextTokenPool.Get(); v != nil {
+		pooled = v.(*[]argonautTextToken)
+		tokens = (*pooled)[:0]
+	}
+	if cap(tokens) < wantCap {
+		tokens = make([]argonautTextToken, 0, wantCap)
+		pooled = &tokens
+	}
+	p := argonautTextParser{document: argonautTextDocument{text: text, tokens: tokens, pooled: pooled}}
 	if !p.value(0) {
+		p.document.release()
 		return argonautTextCursor{}, false
 	}
 	p.space()
 	if p.pos != len(text) {
+		p.document.release()
 		return argonautTextCursor{}, false
 	}
 	return argonautTextCursor{&p.document, 0}, true
 }
 
 func (p *argonautTextParser) space() {
-	for p.pos < len(p.document.text) {
-		switch p.document.text[p.pos] {
+	pos := p.pos
+	text := p.document.text
+	if pos < len(text) && text[pos] > ' ' {
+		return
+	}
+	for pos < len(text) {
+		switch text[pos] {
 		case ' ', '\t', '\n', '\r':
-			p.pos++
+			pos++
 		default:
+			p.pos = pos
 			return
 		}
 	}
+	p.pos = pos
 }
 
 func (p *argonautTextParser) take(c byte) bool {
@@ -201,6 +291,9 @@ func (p *argonautTextParser) string() bool {
 	for p.pos < len(text) {
 		c := text[p.pos]
 		p.pos++
+		if c >= 0x20 && c != '"' && c != '\\' && c < utf8.RuneSelf {
+			continue
+		}
 		if c == '"' {
 			end := uint32(p.pos)
 			if escaped || (nonASCII && !utf8.ValidString(text[start+1:p.pos-1])) {
@@ -214,8 +307,9 @@ func (p *argonautTextParser) string() bool {
 		}
 		if c >= utf8.RuneSelf {
 			nonASCII = true
-		}
-		if c != '\\' {
+			for p.pos < len(text) && text[p.pos] >= utf8.RuneSelf {
+				p.pos++
+			}
 			continue
 		}
 		escaped = true
@@ -303,7 +397,7 @@ func (c argonautTextCursor) string(owned bool) string {
 		return value
 	}
 	if owned {
-		return strings.Clone(text)
+		return argonautArenaClone(&c.document.stringChunk, text, len(c.document.text))
 	}
 	return text
 }
@@ -412,33 +506,401 @@ type argonautStreamParser struct {
 	text                 string
 	pos, depth           int
 	lastRaw, lastDecoded string
+	stringChunk          []byte
+	unquoteScratch       []byte
+	rec1Chunk            []gopurs_runtime.RecordData1
+	rec2Chunk            []gopurs_runtime.RecordData2
+	rec3Chunk            []gopurs_runtime.RecordData3
+	rec4Chunk            []gopurs_runtime.RecordData4
+	rec5Chunk            []gopurs_runtime.RecordData5
+	justChunk            []argonautJustCell
+	valHdrs              [][]gopurs_runtime.Value
+	valSlab              []gopurs_runtime.Value
+	fltHdrs              [][]float64
+	fltSlab              []float64
+	strHdrs              [][]string
+	strSlab              []string
+	i32Hdrs              [][]int32
+	i32Slab              []int32
+	i64Slab              []int64
 }
 
 type argonautStreamWorker func(*recordDecodePlan, *fieldKind, *argonautStreamParser) (gopurs_runtime.Value, bool)
 
-func (p *argonautStreamParser) space() {
-	for p.pos < len(p.text) {
-		switch p.text[p.pos] {
+//go:noinline
+func (p *argonautStreamParser) spaceSlow() {
+	pos := p.pos
+	text := p.text
+	for pos < len(text) {
+		switch text[pos] {
 		case ' ', '\t', '\n', '\r':
-			p.pos++
+			pos++
 		default:
+			p.pos = pos
 			return
 		}
 	}
+	p.pos = pos
 }
-func (p *argonautStreamParser) peek() byte {
-	p.space()
+func (p *argonautStreamParser) space() {
+	if p.pos < len(p.text) && p.text[p.pos] > ' ' {
+		return
+	}
+	p.spaceSlow()
+}
+
+//go:noinline
+func (p *argonautStreamParser) peekSlow() byte {
+	p.spaceSlow()
 	if p.pos == len(p.text) {
 		return 0
 	}
 	return p.text[p.pos]
 }
-func (p *argonautStreamParser) take(c byte) bool {
-	if p.peek() != c {
-		return false
+func (p *argonautStreamParser) peek() byte {
+	if p.pos < len(p.text) && p.text[p.pos] > ' ' {
+		return p.text[p.pos]
 	}
-	p.pos++
-	return true
+	return p.peekSlow()
+}
+
+//go:noinline
+func (p *argonautStreamParser) takeSlow(c byte) bool {
+	p.spaceSlow()
+	if p.pos < len(p.text) && p.text[p.pos] == c {
+		p.pos++
+		return true
+	}
+	return false
+}
+func (p *argonautStreamParser) take(c byte) bool {
+	if p.pos < len(p.text) && p.text[p.pos] == c {
+		p.pos++
+		return true
+	}
+	return p.takeSlow(c)
+}
+
+func (p *argonautStreamParser) int64() (int64, bool) {
+	text := p.text
+	pos := p.pos
+	n := len(text)
+	if pos < n && text[pos] <= ' ' {
+		p.spaceSlow()
+		pos = p.pos
+	}
+	if pos >= n {
+		return 0, false
+	}
+	start := pos
+	neg := text[pos] == '-'
+	if neg {
+		pos++
+		if pos >= n {
+			return 0, false
+		}
+	}
+	var mag int64
+	digits := 0
+	if text[pos] == '0' {
+		pos++
+		digits = 1
+	} else if text[pos] >= '1' && text[pos] <= '9' {
+		for pos < n && text[pos] >= '0' && text[pos] <= '9' {
+			mag = mag*10 + int64(text[pos]-'0')
+			digits++
+			pos++
+		}
+	} else {
+		return 0, false
+	}
+	if digits <= 15 && (pos == n || (text[pos] != '.' && text[pos] != 'e' && text[pos] != 'E')) {
+		if pos < n && text[pos] >= '0' && text[pos] <= '9' {
+			return 0, false
+		}
+		p.pos = pos
+		if neg {
+			return -mag, true
+		}
+		return mag, true
+	}
+	end, f, ok := argonautStreamScanNumber(text, start)
+	if !ok {
+		return 0, false
+	}
+	v, ok := intFromNumber(f)
+	if !ok {
+		return 0, false
+	}
+	p.pos = end
+	return v, true
+}
+
+func (p *argonautStreamParser) slabCap(minCap, maxCap, bytesPerElem int) int {
+	rem := len(p.text) - p.pos
+	if rem <= 0 {
+		return minCap
+	}
+	est := rem / bytesPerElem
+	if est < minCap {
+		return minCap
+	}
+	if est > maxCap {
+		return maxCap
+	}
+	return est
+}
+
+//go:noinline
+func (p *argonautStreamParser) justRefill() {
+	p.justChunk = make([]argonautJustCell, p.slabCap(8, 256, 64))
+}
+
+func (p *argonautStreamParser) just(plan *recordDecodePlan, value gopurs_runtime.Value) gopurs_runtime.Value {
+	if !plan.justSlabOK {
+		return plan.mkJust(value)
+	}
+	if len(p.justChunk) == 0 {
+		p.justRefill()
+	}
+	slot := &p.justChunk[0]
+	p.justChunk = p.justChunk[1:]
+	*slot = argonautJustCell{Rc: 1, V0: value}
+	return gopurs_runtime.Value{Type: gopurs_runtime.TypeConstructor, IntVal: plan.justTag, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+//go:noinline
+func (p *argonautStreamParser) rec1Refill() {
+	p.rec1Chunk = make([]gopurs_runtime.RecordData1, p.slabCap(8, 256, 48))
+}
+
+func (p *argonautStreamParser) record1(keys *gopurs_runtime.RecordKeys1, v0 gopurs_runtime.Value) gopurs_runtime.Value {
+	if len(p.rec1Chunk) == 0 {
+		p.rec1Refill()
+	}
+	slot := &p.rec1Chunk[0]
+	p.rec1Chunk = p.rec1Chunk[1:]
+	*slot = gopurs_runtime.RecordData1{RecordKeys1: keys, V0: v0}
+	return gopurs_runtime.Value{Type: gopurs_runtime.TypeRecord1, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+//go:noinline
+func (p *argonautStreamParser) rec2Refill() {
+	p.rec2Chunk = make([]gopurs_runtime.RecordData2, p.slabCap(8, 256, 64))
+}
+
+func (p *argonautStreamParser) record2(keys *gopurs_runtime.RecordKeys2, v0, v1 gopurs_runtime.Value) gopurs_runtime.Value {
+	if len(p.rec2Chunk) == 0 {
+		p.rec2Refill()
+	}
+	slot := &p.rec2Chunk[0]
+	p.rec2Chunk = p.rec2Chunk[1:]
+	*slot = gopurs_runtime.RecordData2{RecordKeys2: keys, V0: v0, V1: v1}
+	return gopurs_runtime.Value{Type: gopurs_runtime.TypeRecord2, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+//go:noinline
+func (p *argonautStreamParser) rec3Refill() {
+	p.rec3Chunk = make([]gopurs_runtime.RecordData3, p.slabCap(8, 256, 96))
+}
+
+func (p *argonautStreamParser) record3(keys *gopurs_runtime.RecordKeys3, v0, v1, v2 gopurs_runtime.Value) gopurs_runtime.Value {
+	if len(p.rec3Chunk) == 0 {
+		p.rec3Refill()
+	}
+	slot := &p.rec3Chunk[0]
+	p.rec3Chunk = p.rec3Chunk[1:]
+	*slot = gopurs_runtime.RecordData3{RecordKeys3: keys, V0: v0, V1: v1, V2: v2}
+	return gopurs_runtime.Value{Type: gopurs_runtime.TypeRecord3, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+//go:noinline
+func (p *argonautStreamParser) rec4Refill() {
+	p.rec4Chunk = make([]gopurs_runtime.RecordData4, p.slabCap(4, 128, 128))
+}
+
+func (p *argonautStreamParser) record4(keys *gopurs_runtime.RecordKeys4, v0, v1, v2, v3 gopurs_runtime.Value) gopurs_runtime.Value {
+	if len(p.rec4Chunk) == 0 {
+		p.rec4Refill()
+	}
+	slot := &p.rec4Chunk[0]
+	p.rec4Chunk = p.rec4Chunk[1:]
+	*slot = gopurs_runtime.RecordData4{RecordKeys4: keys, V0: v0, V1: v1, V2: v2, V3: v3}
+	return gopurs_runtime.Value{Type: gopurs_runtime.TypeRecord4, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+//go:noinline
+func (p *argonautStreamParser) rec5Refill() {
+	p.rec5Chunk = make([]gopurs_runtime.RecordData5, p.slabCap(8, 256, 128))
+}
+
+func (p *argonautStreamParser) record5(keys *gopurs_runtime.RecordKeys5, v0, v1, v2, v3, v4 gopurs_runtime.Value) gopurs_runtime.Value {
+	if len(p.rec5Chunk) == 0 {
+		p.rec5Refill()
+	}
+	slot := &p.rec5Chunk[0]
+	p.rec5Chunk = p.rec5Chunk[1:]
+	*slot = gopurs_runtime.RecordData5{RecordKeys5: keys, V0: v0, V1: v1, V2: v2, V3: v3, V4: v4}
+	return gopurs_runtime.Value{Type: gopurs_runtime.TypeRecord5, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+func (p *argonautStreamParser) arrayValueOwned(out []gopurs_runtime.Value) gopurs_runtime.Value {
+	if len(out) == 0 {
+		return gopurs_runtime.Array(nil)
+	}
+	if len(p.valHdrs) == 0 {
+		p.valHdrs = make([][]gopurs_runtime.Value, p.slabCap(8, 256, 128))
+	}
+	hdr := &p.valHdrs[0]
+	p.valHdrs = p.valHdrs[1:]
+	*hdr = out
+	return gopurs_runtime.Value{Type: gopurs_runtime.TypeArray, UnsafePtr: unsafe.Pointer(hdr)}
+}
+
+func (p *argonautStreamParser) arrayValueCopy(src []gopurs_runtime.Value) gopurs_runtime.Value {
+	n := len(src)
+	if n == 0 {
+		return gopurs_runtime.Array(nil)
+	}
+	if len(p.valSlab) < n {
+		capN := p.slabCap(32, 512, 64)
+		if n > capN {
+			capN = n
+		}
+		p.valSlab = make([]gopurs_runtime.Value, capN)
+	}
+	out := p.valSlab[:n:n]
+	p.valSlab = p.valSlab[n:]
+	copy(out, src)
+	return p.arrayValueOwned(out)
+}
+
+func (p *argonautStreamParser) copyFloat64s(src []float64) []float64 {
+	n := len(src)
+	if n == 0 {
+		return nil
+	}
+	if len(p.fltSlab) < n {
+		capN := p.slabCap(64, 512, 32)
+		if n > capN {
+			capN = n
+		}
+		p.fltSlab = make([]float64, capN)
+	}
+	out := p.fltSlab[:n:n]
+	p.fltSlab = p.fltSlab[n:]
+	copy(out, src)
+	return out
+}
+
+func (p *argonautStreamParser) floatArrayOwned(out []float64) gopurs_runtime.Value {
+	if len(out) == 0 {
+		return gopurs_runtime.FloatArray(nil)
+	}
+	if len(p.fltHdrs) == 0 {
+		p.fltHdrs = make([][]float64, p.slabCap(8, 256, 128))
+	}
+	hdr := &p.fltHdrs[0]
+	p.fltHdrs = p.fltHdrs[1:]
+	*hdr = out
+	return gopurs_runtime.Value{Type: gopurs_runtime.TypeFloatArray, UnsafePtr: unsafe.Pointer(hdr)}
+}
+
+func (p *argonautStreamParser) floatArrayCopy(src []float64) gopurs_runtime.Value {
+	return p.floatArrayOwned(p.copyFloat64s(src))
+}
+
+func (p *argonautStreamParser) copyStrings(src []string) []string {
+	n := len(src)
+	if n == 0 {
+		return nil
+	}
+	if len(p.strSlab) < n {
+		capN := p.slabCap(32, 512, 64)
+		if n > capN {
+			capN = n
+		}
+		p.strSlab = make([]string, capN)
+	}
+	out := p.strSlab[:n:n]
+	p.strSlab = p.strSlab[n:]
+	copy(out, src)
+	return out
+}
+
+func (p *argonautStreamParser) stringArrayOwned(out []string) gopurs_runtime.Value {
+	if len(out) == 0 {
+		return gopurs_runtime.StringArray(nil)
+	}
+	if len(p.strHdrs) == 0 {
+		p.strHdrs = make([][]string, p.slabCap(8, 256, 128))
+	}
+	hdr := &p.strHdrs[0]
+	p.strHdrs = p.strHdrs[1:]
+	*hdr = out
+	return gopurs_runtime.Value{Type: gopurs_runtime.TypeStringArray, UnsafePtr: unsafe.Pointer(hdr)}
+}
+
+func (p *argonautStreamParser) stringArrayCopy(src []string) gopurs_runtime.Value {
+	return p.stringArrayOwned(p.copyStrings(src))
+}
+
+func (p *argonautStreamParser) copyInt64s(src []int64) []int64 {
+	n := len(src)
+	if n == 0 {
+		return nil
+	}
+	if len(p.i64Slab) < n {
+		capN := p.slabCap(64, 512, 32)
+		if n > capN {
+			capN = n
+		}
+		p.i64Slab = make([]int64, capN)
+	}
+	out := p.i64Slab[:n:n]
+	p.i64Slab = p.i64Slab[n:]
+	copy(out, src)
+	return out
+}
+
+func (p *argonautStreamParser) intArrayOwned(src []int64) gopurs_runtime.Value {
+	return gopurs_runtime.IntArray(src)
+}
+
+func (p *argonautStreamParser) intArrayCopy(src []int64) gopurs_runtime.Value {
+	n := len(src)
+	if n == 0 {
+		return gopurs_runtime.Int32Array(nil)
+	}
+	all32 := true
+	for _, x := range src {
+		if int64(int32(x)) != x {
+			all32 = false
+			break
+		}
+	}
+	if all32 {
+		if len(p.i32Slab) < n {
+			capN := p.slabCap(64, 512, 32)
+			if n > capN {
+				capN = n
+			}
+			p.i32Slab = make([]int32, capN)
+		}
+		out := p.i32Slab[:n:n]
+		p.i32Slab = p.i32Slab[n:]
+		for i, x := range src {
+			out[i] = int32(x)
+		}
+		if len(p.i32Hdrs) == 0 {
+			p.i32Hdrs = make([][]int32, p.slabCap(8, 256, 128))
+		}
+		hdr := &p.i32Hdrs[0]
+		p.i32Hdrs = p.i32Hdrs[1:]
+		*hdr = out
+		return gopurs_runtime.Value{Type: gopurs_runtime.TypeInt32Array, UnsafePtr: unsafe.Pointer(hdr)}
+	}
+	return gopurs_runtime.IntArray(p.copyInt64s(src))
 }
 func (p *argonautStreamParser) enter() bool {
 	if p.depth >= 10000 {
@@ -448,36 +910,341 @@ func (p *argonautStreamParser) enter() bool {
 	return true
 }
 func (p *argonautStreamParser) leave() { p.depth-- }
-func (p *argonautStreamParser) string(owned bool) (string, bool) {
-	p.space()
-	start := p.pos
-	next, end, ok := argonautStreamScanString(p.text, start)
-	if !ok {
+func (p *argonautStreamParser) key() (string, bool) {
+	text := p.text
+	pos := p.pos
+	n := len(text)
+	if pos < n && text[pos] != '"' {
+		p.spaceSlow()
+		pos = p.pos
+	}
+	if pos >= n || text[pos] != '"' {
 		return "", false
 	}
-	p.pos = next
-	raw := p.text[start+1 : next-1]
-	if end&argonautTextNormalize != 0 {
-		if owned && raw == p.lastRaw {
-			return p.lastDecoded, true
+	pos++
+	start := pos
+	for pos < n {
+		c := text[pos]
+		if c == '"' {
+			k := text[start:pos]
+			pos++
+			if pos < n && text[pos] == ':' {
+				p.pos = pos + 1
+				return k, true
+			}
+			p.pos = pos
+			if !p.takeSlow(':') {
+				return "", false
+			}
+			return k, true
 		}
-		decoded, ok := argonautUnquoteJSON(raw)
-		if !ok {
+		if c < 0x20 || c == '\\' || c >= utf8.RuneSelf {
+			k, ok := p.stringSlow(false, start-1, pos)
+			if !ok || !p.take(':') {
+				return "", false
+			}
+			return k, true
+		}
+		pos++
+	}
+	return "", false
+}
+
+func (p *argonautStreamParser) string(owned bool) (string, bool) {
+	text := p.text
+	pos := p.pos
+	n := len(text)
+	if pos < n && text[pos] != '"' {
+		p.spaceSlow()
+		pos = p.pos
+	}
+	if pos >= n || text[pos] != '"' {
+		return "", false
+	}
+	start := pos + 1
+	pos = start
+	for pos < n {
+		c := text[pos]
+		if c == '"' {
+			raw := text[start:pos]
+			p.pos = pos + 1
+			if !owned {
+				return raw, true
+			}
+			rn := len(raw)
+			if rn == 0 {
+				return "", true
+			}
+			if cap(p.stringChunk)-len(p.stringChunk) >= rn {
+				off := len(p.stringChunk)
+				p.stringChunk = append(p.stringChunk, raw...)
+				return unsafe.String(&p.stringChunk[off], rn), true
+			}
+			return argonautArenaCloneSlow(&p.stringChunk, raw, n), true
+		}
+		if c < 0x20 || c == '\\' || c >= utf8.RuneSelf {
+			return p.stringSlow(owned, start-1, pos)
+		}
+		pos++
+	}
+	return "", false
+}
+
+//go:noinline
+func (p *argonautStreamParser) stringSlow(owned bool, start, pos int) (string, bool) {
+	text := p.text
+	n := len(text)
+	contentStart := start + 1
+	if owned && len(p.lastRaw) > 0 && contentStart+len(p.lastRaw) < n &&
+		text[contentStart+len(p.lastRaw)] == '"' &&
+		text[contentStart:contentStart+len(p.lastRaw)] == p.lastRaw {
+		p.pos = contentStart + len(p.lastRaw) + 1
+		return p.lastDecoded, true
+	}
+	if text[pos] < 0x20 {
+		return "", false
+	}
+	nonASCII := false
+	if text[pos] >= utf8.RuneSelf {
+		nonASCII = true
+		for pos < n {
+			c := text[pos]
+			if c == '"' {
+				raw := text[contentStart:pos]
+				p.pos = pos + 1
+				if utf8.ValidString(raw) {
+					if !owned {
+						return raw, true
+					}
+					rn := len(raw)
+					if cap(p.stringChunk)-len(p.stringChunk) >= rn {
+						off := len(p.stringChunk)
+						p.stringChunk = append(p.stringChunk, raw...)
+						return unsafe.String(&p.stringChunk[off], rn), true
+					}
+					return argonautArenaCloneSlow(&p.stringChunk, raw, n), true
+				}
+				decoded, ok := p.unquoteOwned(raw)
+				if ok && owned {
+					p.lastRaw = raw
+					p.lastDecoded = decoded
+				}
+				return decoded, ok
+			}
+			if c == '\\' {
+				break
+			}
+			if c < 0x20 {
+				return "", false
+			}
+			pos++
+		}
+		if pos >= n {
 			return "", false
 		}
-		if owned {
-			p.lastRaw = raw
-			p.lastDecoded = decoded
+	}
+	// Single-pass escape decoding starting from the first backslash at pos.
+	buf := p.unquoteScratch[:0]
+	prefix := text[contentStart:pos]
+	if !nonASCII || utf8.ValidString(prefix) {
+		buf = append(buf, prefix...)
+	} else {
+		for k := 0; k < len(prefix); {
+			r, size := utf8.DecodeRuneInString(prefix[k:])
+			buf = utf8.AppendRune(buf, r)
+			k += size
 		}
-		return decoded, true
 	}
-	if owned {
-		return strings.Clone(raw), true
+	i := pos
+	for i < n {
+		segStart := i
+		for i < n {
+			b := text[i]
+			if b == '"' || b == '\\' || b < 0x20 || b >= utf8.RuneSelf {
+				break
+			}
+			i++
+		}
+		if i > segStart {
+			buf = append(buf, text[segStart:i]...)
+		}
+		if i == n {
+			return "", false
+		}
+		c := text[i]
+		if c == '"' {
+			p.pos = i + 1
+			p.unquoteScratch = buf
+			var decoded string
+			if bn := len(buf); bn > 0 {
+				if cap(p.stringChunk)-len(p.stringChunk) >= bn {
+					off := len(p.stringChunk)
+					p.stringChunk = append(p.stringChunk, buf...)
+					decoded = unsafe.String(&p.stringChunk[off], bn)
+				} else {
+					decoded = argonautArenaCloneSlow(&p.stringChunk, unsafe.String(unsafe.SliceData(buf), bn), n)
+				}
+			}
+			if owned {
+				p.lastRaw = text[contentStart:i]
+				p.lastDecoded = decoded
+			}
+			return decoded, true
+		}
+		if c < 0x20 {
+			return "", false
+		}
+		if c >= utf8.RuneSelf {
+			j := i + 1
+			for j < n && text[j] >= utf8.RuneSelf {
+				j++
+			}
+			if utf8.ValidString(text[i:j]) {
+				buf = append(buf, text[i:j]...)
+				i = j
+				continue
+			}
+			r, size := utf8.DecodeRuneInString(text[i:])
+			buf = utf8.AppendRune(buf, r)
+			i += size
+			continue
+		}
+		i++ // backslash
+		if i == n {
+			return "", false
+		}
+		escape := text[i]
+		i++
+		switch escape {
+		case '"', '\\', '/':
+			buf = append(buf, escape)
+		case 'b':
+			buf = append(buf, '\b')
+		case 'f':
+			buf = append(buf, '\f')
+		case 'n':
+			buf = append(buf, '\n')
+		case 'r':
+			buf = append(buf, '\r')
+		case 't':
+			buf = append(buf, '\t')
+		case 'u':
+			r, ok := argonautJSONHex4(text, i)
+			if !ok {
+				return "", false
+			}
+			i += 4
+			if r >= 0xd800 && r <= 0xdbff {
+				if i+6 <= n && text[i] == '\\' && text[i+1] == 'u' {
+					low, valid := argonautJSONHex4(text, i+2)
+					if valid && low >= 0xdc00 && low <= 0xdfff {
+						r = utf16.DecodeRune(r, low)
+						i += 6
+					} else {
+						r = utf8.RuneError
+					}
+				} else {
+					r = utf8.RuneError
+				}
+			} else if r >= 0xdc00 && r <= 0xdfff {
+				r = utf8.RuneError
+			}
+			buf = utf8.AppendRune(buf, r)
+		default:
+			return "", false
+		}
 	}
-	return raw, true
+	return "", false
+}
+
+func (p *argonautStreamParser) unquoteOwned(text string) (string, bool) {
+	buf := p.unquoteScratch[:0]
+	for i := 0; i < len(text); {
+		start := i
+		for i < len(text) {
+			b := text[i]
+			if b == '\\' || b < 0x20 || b >= utf8.RuneSelf {
+				break
+			}
+			i++
+		}
+		if i > start {
+			buf = append(buf, text[start:i]...)
+		}
+		if i == len(text) {
+			break
+		}
+		c := text[i]
+		if c < 0x20 {
+			return "", false
+		}
+		if c >= utf8.RuneSelf {
+			j := i + 1
+			for j < len(text) && text[j] >= utf8.RuneSelf {
+				j++
+			}
+			if utf8.ValidString(text[i:j]) {
+				buf = append(buf, text[i:j]...)
+				i = j
+				continue
+			}
+			r, size := utf8.DecodeRuneInString(text[i:])
+			buf = utf8.AppendRune(buf, r)
+			i += size
+			continue
+		}
+		i++ // backslash
+		if i == len(text) {
+			return "", false
+		}
+		escape := text[i]
+		i++
+		switch escape {
+		case '"', '\\', '/':
+			buf = append(buf, escape)
+		case 'b':
+			buf = append(buf, '\b')
+		case 'f':
+			buf = append(buf, '\f')
+		case 'n':
+			buf = append(buf, '\n')
+		case 'r':
+			buf = append(buf, '\r')
+		case 't':
+			buf = append(buf, '\t')
+		case 'u':
+			r, ok := argonautJSONHex4(text, i)
+			if !ok {
+				return "", false
+			}
+			i += 4
+			if r >= 0xd800 && r <= 0xdbff {
+				if i+6 <= len(text) && text[i] == '\\' && text[i+1] == 'u' {
+					low, valid := argonautJSONHex4(text, i+2)
+					if valid && low >= 0xdc00 && low <= 0xdfff {
+						r = utf16.DecodeRune(r, low)
+						i += 6
+					} else {
+						r = utf8.RuneError
+					}
+				} else {
+					r = utf8.RuneError
+				}
+			} else if r >= 0xdc00 && r <= 0xdfff {
+				r = utf8.RuneError
+			}
+			buf = utf8.AppendRune(buf, r)
+		default:
+			return "", false
+		}
+	}
+	p.unquoteScratch = buf
+	return argonautArenaClone(&p.stringChunk, unsafe.String(unsafe.SliceData(buf), len(buf)), len(p.text)), true
 }
 func (p *argonautStreamParser) number() (float64, bool) {
-	p.space()
+	if p.pos < len(p.text) && p.text[p.pos] <= ' ' {
+		p.spaceSlow()
+	}
 	if p.pos == len(p.text) {
 		return 0, false
 	}
@@ -529,8 +1296,33 @@ func argonautStreamScanString(text string, start int) (int, uint32, bool) {
 		return start, 0, false
 	}
 	pos := start + 1
+	n := len(text)
+	rawBytes := unsafe.Slice(unsafe.StringData(text), n)
 	escaped, nonASCII := false, false
-	for pos < len(text) {
+	for pos < n {
+		for pos+8 <= n {
+			w := binary.LittleEndian.Uint64(rawBytes[pos:])
+			ctrlOrHi := ((w - 0x2020202020202020) | w) & 0x8080808080808080
+			q := w ^ 0x2222222222222222
+			isQuote := (q - 0x0101010101010101) & ^q & 0x8080808080808080
+			s := w ^ 0x5c5c5c5c5c5c5c5c
+			isSlash := (s - 0x0101010101010101) & ^s & 0x8080808080808080
+			if mask := ctrlOrHi | isQuote | isSlash; mask != 0 {
+				pos += bits.TrailingZeros64(mask) >> 3
+				goto special
+			}
+			pos += 8
+		}
+		for pos < n {
+			c := text[pos]
+			if c >= 0x20 && c != '"' && c != '\\' && c < utf8.RuneSelf {
+				pos++
+				continue
+			}
+			goto special
+		}
+		return pos, 0, false
+	special:
 		c := text[pos]
 		pos++
 		if c == '"' {
@@ -545,12 +1337,13 @@ func argonautStreamScanString(text string, start int) (int, uint32, bool) {
 		}
 		if c >= utf8.RuneSelf {
 			nonASCII = true
-		}
-		if c != '\\' {
+			for pos < n && text[pos] >= utf8.RuneSelf {
+				pos++
+			}
 			continue
 		}
 		escaped = true
-		if pos == len(text) {
+		if pos == n {
 			return pos, 0, false
 		}
 		escape := text[pos]
