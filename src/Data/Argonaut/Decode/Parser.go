@@ -748,13 +748,7 @@ func (p *argonautStreamParser) arrayValueOwned(out []gopurs_runtime.Value) gopur
 	if len(out) == 0 {
 		return gopurs_runtime.Array(nil)
 	}
-	if len(p.valHdrs) == 0 {
-		p.valHdrs = make([][]gopurs_runtime.Value, p.slabCap(8, 256, 128))
-	}
-	hdr := &p.valHdrs[0]
-	p.valHdrs = p.valHdrs[1:]
-	*hdr = out
-	return gopurs_runtime.Value{Type: gopurs_runtime.TypeArray, UnsafePtr: unsafe.Pointer(hdr)}
+	return gopurs_runtime.Array(out)
 }
 
 func (p *argonautStreamParser) arrayValueCopy(src []gopurs_runtime.Value) gopurs_runtime.Value {
@@ -797,13 +791,7 @@ func (p *argonautStreamParser) floatArrayOwned(out []float64) gopurs_runtime.Val
 	if len(out) == 0 {
 		return gopurs_runtime.FloatArray(nil)
 	}
-	if len(p.fltHdrs) == 0 {
-		p.fltHdrs = make([][]float64, p.slabCap(8, 256, 128))
-	}
-	hdr := &p.fltHdrs[0]
-	p.fltHdrs = p.fltHdrs[1:]
-	*hdr = out
-	return gopurs_runtime.Value{Type: gopurs_runtime.TypeFloatArray, UnsafePtr: unsafe.Pointer(hdr)}
+	return gopurs_runtime.FloatArray(out)
 }
 
 func (p *argonautStreamParser) floatArrayCopy(src []float64) gopurs_runtime.Value {
@@ -832,13 +820,7 @@ func (p *argonautStreamParser) stringArrayOwned(out []string) gopurs_runtime.Val
 	if len(out) == 0 {
 		return gopurs_runtime.StringArray(nil)
 	}
-	if len(p.strHdrs) == 0 {
-		p.strHdrs = make([][]string, p.slabCap(8, 256, 128))
-	}
-	hdr := &p.strHdrs[0]
-	p.strHdrs = p.strHdrs[1:]
-	*hdr = out
-	return gopurs_runtime.Value{Type: gopurs_runtime.TypeStringArray, UnsafePtr: unsafe.Pointer(hdr)}
+	return gopurs_runtime.StringArray(out)
 }
 
 func (p *argonautStreamParser) stringArrayCopy(src []string) gopurs_runtime.Value {
@@ -892,13 +874,7 @@ func (p *argonautStreamParser) intArrayCopy(src []int64) gopurs_runtime.Value {
 		for i, x := range src {
 			out[i] = int32(x)
 		}
-		if len(p.i32Hdrs) == 0 {
-			p.i32Hdrs = make([][]int32, p.slabCap(8, 256, 128))
-		}
-		hdr := &p.i32Hdrs[0]
-		p.i32Hdrs = p.i32Hdrs[1:]
-		*hdr = out
-		return gopurs_runtime.Value{Type: gopurs_runtime.TypeInt32Array, UnsafePtr: unsafe.Pointer(hdr)}
+		return gopurs_runtime.Int32Array(out)
 	}
 	return gopurs_runtime.IntArray(p.copyInt64s(src))
 }
