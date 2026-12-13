@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build and test (gopurs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: Check Go formatting
+        run: |
+          unformatted=$(gofmt -l src test 2>/dev/null || true)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install PureScript and Spago
+        run: npm install -g purescript@0.15.15 spago@1.0.3
+
+      - name: Install gopurs
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/0x000000000000000000001/gopurs/main/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/gopurs" --version
+
+      - name: Fetch sibling gopurs-* dependencies
+        run: |
+          python3 - <<'EOF'
+          import os, re, subprocess
+          org = "https://github.com/0x000000000000000000001"
+          parent = os.path.dirname(os.getcwd())
+          seen = {os.path.basename(os.getcwd())}
+          queue = [os.getcwd()]
+          while queue:
+              cur = queue.pop(0)
+              cfg = os.path.join(cur, "spago.yaml")
+              if not os.path.isfile(cfg):
+                  continue
+              text = open(cfg, "r", encoding="utf-8").read()
+              for m in re.finditer(r'path:\s*["\']?\.\./(gopurs-[a-z0-9-]+)["\']?', text):
+                  dep = m.group(1)
+                  if dep in seen:
+                      continue
+                  seen.add(dep)
+                  dest = os.path.join(parent, dep)
+                  if not os.path.isdir(dest):
+                      subprocess.run(["git", "clone", "--depth", "1", f"{org}/{dep}.git", dest], check=True)
+                  queue.append(dest)
+          EOF
+
+      - name: Run tests (Release)
+        run: ./bin/test
+
+      - name: Run tests (Dev)
+        run: ./bin/test --dev

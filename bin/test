@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+DEV=0
+CLEAN=0
+for arg in "$@"; do
+  case "$arg" in
+    -d|--dev) DEV=1 ;;
+    -c|--clean) CLEAN=1 ;;
+    -h|--help)
+      echo "Usage: ./bin/test [-d|--dev] [-c|--clean]"
+      exit 0
+      ;;
+    *) echo "Unknown option: $arg" >&2; exit 2 ;;
+  esac
+done
+
+if [ "$CLEAN" -eq 1 ] && [ -d "../gopurs" ]; then
+  (cd ../gopurs && npm run build:native)
+fi
+
+rm -rf output .spago .cache .build
+
+echo "=== Fetching Spago dependencies ==="
+spago fetch || { echo "Spago fetch failed" >&2; exit 1; }
+
+if [ -n "${GOPURS_BIN:-}" ]; then
+  GOPURS="$GOPURS_BIN"
+elif [ -x "../gopurs/bin/gopurs" ]; then
+  GOPURS="$(cd ../gopurs && pwd)/bin/gopurs"
+elif command -v gopurs >/dev/null 2>&1; then
+  GOPURS="$(command -v gopurs)"
+else
+  echo "gopurs binary not found (set GOPURS_BIN, install gopurs on PATH, or place ../gopurs/bin/gopurs)" >&2
+  exit 1
+fi
+
+PROFILE_ARGS=()
+PROFILE_LABEL="release"
+if [ "$DEV" -eq 1 ]; then
+  PROFILE_ARGS=(--dev)
+  PROFILE_LABEL="dev"
+fi
+
+echo "=== Compiling and running tests (${PROFILE_LABEL}) ==="
+GOPURS_NO_PRUNE=1 "$GOPURS" ${PROFILE_ARGS[@]+"${PROFILE_ARGS[@]}"} --spago-test --main Test.Main -o .build/test_app
+GOGC=1000 ./.build/test_app
+
+echo "=== Running native record-plan and streaming tests (-race) ==="
+GOPURS_BIN="$GOPURS" node test/record-plan.mjs
+
+echo "=== Running typed-plans end-to-end and ownership tests (-race) ==="
+GOPURS_BIN="$GOPURS" node test/typed-plans.mjs ${PROFILE_ARGS[@]+"${PROFILE_ARGS[@]}"}

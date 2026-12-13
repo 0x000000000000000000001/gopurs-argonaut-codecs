@@ -1,5 +1,10 @@
-.purmeta/
 .spago/
 output/
-output.bak/
+.cache/
+.build/
+.purmeta/
+node_modules/
 .DS_Store
+spago.lock
+test_app
+*.test

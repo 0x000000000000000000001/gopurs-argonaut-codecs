@@ -1,4 +1,5 @@
-package Record
+// Package record implements typed JSON record decoding plans against the gopurs_runtime ABI.
+package record
 
 import (
 	"math"
@@ -314,10 +315,10 @@ func (plan *recordDecodePlan) mkJust(value gopurs_runtime.Value) gopurs_runtime.
 
 // intFromNumber mirrors Data.Int.FromNumberImpl on this runtime.
 func intFromNumber(n float64) (int64, bool) {
-	if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n {
+	if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n || n < -2147483648 || n > 2147483647 {
 		return 0, false
 	}
-	return int64(int(n)), true
+	return int64(n), true
 }
 
 // ---------------------------------------------------------------------------

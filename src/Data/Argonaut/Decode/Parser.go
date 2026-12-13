@@ -1,4 +1,5 @@
-package Parser
+// Package parser implements direct JSON text and streaming decoders against the gopurs_runtime ABI.
+package parser
 
 import (
 	"encoding/binary"
@@ -618,10 +619,17 @@ func (p *argonautStreamParser) int64() (int64, bool) {
 		if pos < n && text[pos] >= '0' && text[pos] <= '9' {
 			return 0, false
 		}
-		p.pos = pos
 		if neg {
+			if mag > 2147483648 {
+				return 0, false
+			}
+			p.pos = pos
 			return -mag, true
 		}
+		if mag > 2147483647 {
+			return 0, false
+		}
+		p.pos = pos
 		return mag, true
 	}
 	end, f, ok := argonautStreamScanNumber(text, start)

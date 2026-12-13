@@ -1,5 +1,5 @@
 package:
-  name: "argonaut-codecs"
+  name: argonaut-codecs
   dependencies:
     - argonaut-core
     - arrays
@@ -19,3 +19,70 @@ package:
     - strings
     - transformers
     - tuples
+
+  test:
+    main: Test.Main
+    dependencies:
+      - assert
+      - console
+      - effect
+      - exceptions
+      - gen
+      - numbers
+      - quickcheck
+      - refs
+
+workspace:
+  packageSet:
+    registry: 77.10.1
+  extraPackages:
+    argonaut-core:
+      path: "../gopurs-argonaut-core"
+    arrays:
+      path: "../gopurs-arrays"
+    assert:
+      path: "../gopurs-assert"
+    console:
+      path: "../gopurs-console"
+    effect:
+      path: "../gopurs-effect"
+    enums:
+      path: "../gopurs-enums"
+    exceptions:
+      path: "../gopurs-exceptions"
+    foldable-traversable:
+      path: "../gopurs-foldable-traversable"
+    foreign:
+      path: "../gopurs-foreign"
+    foreign-object:
+      path: "../gopurs-foreign-object"
+    functions:
+      path: "../gopurs-functions"
+    integers:
+      path: "../gopurs-integers"
+    lazy:
+      path: "../gopurs-lazy"
+    numbers:
+      path: "../gopurs-numbers"
+    ordered-collections:
+      path: "../gopurs-ordered-collections"
+    partial:
+      path: "../gopurs-partial"
+    prelude:
+      path: "../gopurs-prelude"
+    quickcheck:
+      path: "../gopurs-quickcheck"
+    random:
+      path: "../gopurs-random"
+    record:
+      path: "../gopurs-record"
+    refs:
+      path: "../gopurs-refs"
+    st:
+      path: "../gopurs-st"
+    strings:
+      path: "../gopurs-strings"
+    unfoldable:
+      path: "../gopurs-unfoldable"
+    unsafe-coerce:
+      path: "../gopurs-unsafe-coerce"
